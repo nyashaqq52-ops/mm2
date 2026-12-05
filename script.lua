@@ -1,6 +1,6 @@
--- MM2 Trigger UI 2.5: кнопки управления; L скрывает и возвращает интерфейс.
+-- MM2 Trigger UI 2.6: кнопки управления; L скрывает и возвращает интерфейс.
 -- Включён после запуска; фокус окна, чат и меню временно приостанавливают работу.
--- Predict выбирает момент пересечения цели с прицелом; камера и курсор не перемещаются.
+-- Predict проверяет текущую цель и короткий прогноз; камера и курсор не перемещаются.
 -- Сообщения скрипта доступны только в интерфейсе.
 -- По умолчанию цель должна держать Knife. Упреждение приблизительное и регулируется.
 local CONFIG = {GunName = "Gun", KnifeName = "Knife", Range = 1000}
@@ -24,12 +24,16 @@ modes[#modes + 1] = {id = "tool", label = "Tool"}
 
 local enabled, onlyKnife, focused = true, true, false
 local stopped, busy, held, expanded = false, false, false, false
-local interval, modeIndex, attempts = 0.35, 1, 0
+local interval, modeIndex, attempts = 0.18, 1, 0
 local predictionEnabled, predictionStrength = true, 1
-local predictionNote, cachedLead, lastPingAt = "Ожидание цели", 0.08, -math.huge
+local predictionNote, cachedLead, lastPingAt = "Ожидание цели", 0.05, -math.huge
 local lastAttempt, lastError, lastGun = -math.huge, "", "не найдено"
 local heldTool, dragStart, dragPosition, dragInput
 local connections, inputGeneration = {}, 0
+local aimTarget, aimGun, aimSince
+local function resetAim()
+    aimTarget, aimGun, aimSince = nil, nil, nil
+end
 for _, name in ipairs({"MM2_TriggerBot_Rebuilt", "MM2_TriggerUI"}) do
     local old = playerGui:FindFirstChild(name)
     if old then old:Destroy() end
@@ -137,6 +141,7 @@ local function connect(event, callback)
     connections[#connections + 1] = event:Connect(callback)
 end
 local function releaseInputs()
+    resetAim()
     inputGeneration = inputGeneration + 1
     if held then held = false; pcall(release) end
     local tool = heldTool
@@ -156,7 +161,7 @@ local function status(title, detail, color)
     dot.BackgroundColor3 = color or C.accent
 end
 local function diagnosticReport()
-    return string.format("MM2 Trigger UI 2.5\nСтатус: %s\n%s\nОружие: %s\nСпособ: %s\nmouse1click: %s; press/release: %s\nПопыток: %d\nОшибка: %s",
+    return string.format("MM2 Trigger UI 2.6\nСтатус: %s\n%s\nОружие: %s\nСпособ: %s\nmouse1click: %s; press/release: %s\nПопыток: %d\nОшибка: %s",
         statusTitle.Text, statusDetail.Text, lastGun, modes[modeIndex].label,
         tostring(click ~= nil), tostring(press ~= nil and release ~= nil), attempts,
         lastError ~= "" and lastError or "нет")
@@ -227,21 +232,18 @@ end
 local params = RaycastParams.new()
 params.FilterType = Enum.RaycastFilterType.Exclude
 params.IgnoreWater = true
-local predictParams = RaycastParams.new()
-predictParams.FilterType = Enum.RaycastFilterType.Exclude
-predictParams.IgnoreWater = true
 local bodyNames = {"UpperTorso", "LowerTorso", "Torso", "Head"}
 local function leadSeconds()
-    if os.clock() - lastPingAt >= 1 then
+    if os.clock() - lastPingAt >= 0.5 then
         lastPingAt = os.clock()
         local ok, ping = pcall(function() return player:GetNetworkPing() end)
         if ok and type(ping) == "number" and ping >= 0 and ping < math.huge then
-            cachedLead = math.max(0.02, math.min(0.2, ping * 0.5 + 0.02))
-        else
-            cachedLead = 0.08
+            -- GetNetworkPing is round-trip seconds; this is only a short estimate.
+            local estimate = math.max(0.012, math.min(0.1, ping * 0.5 + 0.01))
+            cachedLead = cachedLead * 0.7 + estimate * 0.3
         end
     end
-    return math.min(0.25, cachedLead * predictionStrength)
+    return math.min(0.12, cachedLead * predictionStrength)
 end
 local function eligibleTarget(target, owner)
     if not target or owner == player then return false end
@@ -256,7 +258,7 @@ end
 local function rayBoxDistance(ray, part, offset)
     local origin = part.CFrame:PointToObjectSpace(ray.Origin - offset)
     local direction = part.CFrame:VectorToObjectSpace(ray.Direction)
-    local half = part.Size * 0.45 -- Чуть меньше габаритов: не стреляем на самом краю.
+    local half = part.Size * 0.42 -- Внутренняя область тела: пропускаем касания краёв.
     local near, far = 0, CONFIG.Range
     for _, axis in ipairs({"X", "Y", "Z"}) do
         local o, d, h = origin[axis], direction[axis], half[axis]
@@ -271,56 +273,67 @@ local function rayBoxDistance(ray, part, offset)
     end
     return near
 end
-local function predictedTarget(ray, character, gun, hit, currentTarget, currentOwner)
-    local seconds = leadSeconds()
-    local bestTarget, bestOwner, bestPoint, bestDistance, bestForecast
-    predictionNote = string.format("Упреждение %.0f мс; жду пересечения прицела", seconds * 1000)
-    for _, owner in ipairs(Players:GetPlayers()) do
-        local target = owner.Character
-        if eligibleTarget(target, owner) then
-            local root = target:FindFirstChild("HumanoidRootPart")
-                or target:FindFirstChild("UpperTorso") or target:FindFirstChild("Torso")
-            local velocity = root and root:IsA("BasePart") and root.AssemblyLinearVelocity
-            local distance, usedForecast
-            if velocity and velocity.Magnitude == velocity.Magnitude and velocity.Magnitude < math.huge then
-                usedForecast = true
-                local offset = velocity * seconds
-                if offset.Magnitude > 3 then offset = offset.Unit * 3 end
-                local foundBody = false
-                for _, name in ipairs(bodyNames) do
-                    local part = target:FindFirstChild(name)
-                    if part and part:IsA("BasePart") then
-                        foundBody = true
-                        local d = rayBoxDistance(ray, part, offset)
-                        if d and (not distance or d < distance) then distance = d end
-                    end
-                end
-                if not foundBody and root then distance = rayBoxDistance(ray, root, offset) end
-            elseif target == currentTarget and owner == currentOwner and hit then
-                -- При отсутствии данных движения сохраняем обычное срабатывание.
-                distance = (hit.Position - ray.Origin).Magnitude
-            end
-            if distance and distance <= CONFIG.Range and (not bestDistance or distance < bestDistance) then
-                local point = ray.Origin + ray.Direction * distance
-                predictParams.FilterDescendantsInstances = {character, target}
-                local wall = workspace:Raycast(ray.Origin, ray.Direction * distance, predictParams)
-                local handle = gun:FindFirstChild("Handle")
-                local muzzleWall
-                if handle and handle:IsA("BasePart") then
-                    muzzleWall = workspace:Raycast(handle.Position, point - handle.Position, predictParams)
-                end
-                if not wall and not muzzleWall then
-                    bestTarget, bestOwner, bestPoint, bestDistance, bestForecast = target, owner, point, distance, usedForecast
-                end
+local motionSamples = setmetatable({}, {__mode = "k"})
+local function measuredVelocity(target, root, now)
+    local raw = root.AssemblyLinearVelocity
+    local magnitude = raw.Magnitude
+    if magnitude ~= magnitude or magnitude > 90 then
+        motionSamples[target] = nil
+        return nil
+    end
+    local previous = motionSamples[target]
+    local position = root.Position
+    motionSamples[target] = {velocity = raw, position = position, at = now}
+    if not previous then return raw end -- The aim lock still requires a second valid frame.
+    local dt = now - previous.at
+    if dt <= 0 or dt > 0.12 then return nil end
+    -- A reversal, jump impulse or replication jump invalidates the old forecast.
+    if (raw - previous.velocity).Magnitude > 10 then return nil end
+    if (position - previous.position - previous.velocity * dt).Magnitude > 2 then return nil end
+    return raw * 0.75 + previous.velocity * 0.25
+end
+local function preciseAim(ray, target, gun, now)
+    local nearest, corePart
+    for _, name in ipairs(bodyNames) do
+        local part = target:FindFirstChild(name)
+        if part and part:IsA("BasePart") then
+            local distance = rayBoxDistance(ray, part, Vector3.new(0, 0, 0))
+            if distance and (not nearest or distance < nearest) then
+                nearest, corePart = distance, part
             end
         end
     end
-    if bestTarget then
-        predictionNote = bestForecast
-            and string.format("%s: пересечение прицела примерно через %.0f мс", bestOwner.Name, seconds * 1000)
-            or "Нет данных движения: обычное срабатывание по текущей цели"
+    if not corePart then
+        return nil, "Наведи прицел ближе к середине корпуса или головы."
     end
-    return bestTarget, bestOwner, bestPoint
+    if predictionEnabled then
+        local root = target:FindFirstChild("HumanoidRootPart") or corePart
+        if not root:IsA("BasePart") then return nil, "Нет данных движения цели." end
+        local velocity = measuredVelocity(target, root, now)
+        if not velocity then return nil, "Уточняю движение после появления или рывка цели." end
+        local seconds = leadSeconds()
+        local offset = velocity * seconds
+        if offset.Magnitude > 1.5 then return nil, "Слишком большое смещение для точного прогноза." end
+        -- Require the SAME visible body part both now and during the short forecast.
+        -- Never shoot solely because a player might enter empty crosshair space later.
+        if not rayBoxDistance(ray, corePart, offset * 0.5)
+            or not rayBoxDistance(ray, corePart, offset) then
+            return nil, "Цель выходит из прицела — жду более надёжного момента."
+        end
+        predictionNote = string.format("Тело в прицеле сейчас и в прогнозе %.0f мс", seconds * 1000)
+    else
+        predictionNote = "Predict выключен; проверяю внутреннюю область тела"
+    end
+    local point = ray.Origin + ray.Direction * (nearest + 0.02)
+    local handle = gun:FindFirstChild("Handle")
+    if not handle or not handle:IsA("BasePart") then
+        return nil, "Не найден Handle пистолета: путь выстрела не проверен."
+    end
+    local obstruction = workspace:Raycast(handle.Position, point - handle.Position, params)
+    if obstruction and not obstruction.Instance:IsDescendantOf(target) then
+        return nil, "Между пистолетом и целью есть препятствие."
+    end
+    return point
 end
 local function fail(err)
     lastError = tostring(err)
@@ -340,89 +353,87 @@ local function fire(gun)
         elseif chosen == "press" then
             held = true
             press()
-            task.delay(0.04, finish)
+            task.delay(0.025, finish)
         else
             heldTool = gun
             gun:Activate()
-            task.delay(0.04, finish)
+            task.delay(0.025, finish)
         end
     end)
     if not ok then fail(err) end
+end
+local function waiting(title, detail, color)
+    resetAim()
+    status(title, detail, color)
 end
 local function step()
     if stopped then return end
     if gui.Parent ~= playerGui then stop(); return end
     if not enabled then
+        resetAim()
         if lastError == "" then status("Пауза", "Нажми «Включить» в этом окне.", C.muted) end
         return
     end
     if not windowActive() or Input:GetFocusedTextBox() or GuiService.MenuIsOpen then
         releaseInputs()
-        status("Ожидание игры", "Вернись в Roblox и закрой чат или меню.", C.amber)
+        waiting("Ожидание игры", "Вернись в Roblox и закрой чат или меню.", C.amber)
         return
     end
-    if busy then return end
+    if busy then resetAim(); return end
     local character = player.Character
     local human = character and character:FindFirstChildOfClass("Humanoid")
     if not human or human.Health <= 0 then
         lastGun = "не найдено"
-        status("Ожидание персонажа", "Скрипт продолжит работу после появления персонажа.", C.amber)
+        waiting("Ожидание персонажа", "Скрипт продолжит работу после появления персонажа.", C.amber)
         return
     end
     local gun = character:FindFirstChild(CONFIG.GunName)
     lastGun = gun and gun.Name or "не найдено"
     if not gun or not gun:IsA("Tool") then
-        status("Нужен пистолет", "Возьми " .. CONFIG.GunName .. " в руки.", C.amber)
+        waiting("Нужен пистолет", "Возьми " .. CONFIG.GunName .. " в руки.", C.amber)
         return
     end
-    if not gun.Enabled then status("Оружие недоступно", "Ожидание готовности пистолета.", C.amber); return end
-    if blockedByUI() then status("Курсор над меню", "Перемести курсор с интерфейса на игровое поле.", C.muted); return end
+    if not gun.Enabled then
+        waiting("Оружие недоступно", "Ожидание готовности пистолета.", C.amber)
+        return
+    end
+    if blockedByUI() then
+        waiting("Курсор над меню", "Перемести курсор с интерфейса на игровое поле.", C.muted)
+        return
+    end
+    if Input:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+        waiting("Ручной выстрел", "Отпусти левую кнопку мыши.")
+        return
+    end
     params.FilterDescendantsInstances = {character}
     local ray = mouse.UnitRay
     local hit = workspace:Raycast(ray.Origin, ray.Direction * CONFIG.Range, params)
     local target, owner
     if hit then target, owner = characterFromPart(hit.Instance) end
-    local aimPoint = hit and hit.Position
-    if predictionEnabled then
-        target, owner, aimPoint = predictedTarget(ray, character, gun, hit, target, owner)
-        if not target then
-            status("Predict: ожидание", "Жду, когда подходящая цель пересечёт прицел. Камера остаётся под твоим управлением.")
-            return
-        end
-    else
-        predictionNote = "Predict выключен — обычное наведение"
-    end
-    if not target or owner == player then status("Ожидание цели", "Наведи курсор на игрока."); return end
-    local targetHuman = target:FindFirstChildOfClass("Humanoid")
-    if not targetHuman or targetHuman.Health <= 0 or target:FindFirstChildOfClass("ForceField") then
-        status("Цель недоступна", "Игрок не жив или защищён.", C.muted)
+    if not eligibleTarget(target, owner) then
+        waiting("Ожидание цели", onlyKnife and "Нужна живая цель с Knife в руках, без препятствий." or "Наведи прицел на живого игрока без защиты.")
         return
     end
-    if onlyKnife then
-        local knife = target:FindFirstChild(CONFIG.KnifeName)
-        if not knife or not knife:IsA("Tool") then
-            status("У цели нет ножа", "«С ножом» требует Knife в руках. Скрытый нож не определяется.", C.amber)
-            return
-        end
-    end
-    local handle = gun:FindFirstChild("Handle")
-    if not predictionEnabled and handle and handle:IsA("BasePart") then
-        local obstruction = workspace:Raycast(handle.Position, aimPoint - handle.Position, params)
-        if obstruction and not obstruction.Instance:IsDescendantOf(target) then
-            status("Путь перекрыт", "Между пистолетом и целью есть препятствие.", C.amber)
-            return
-        end
-    end
-    if Input:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
-        status("Ручной выстрел", "Отпусти левую кнопку мыши.")
+    local now = os.clock()
+    local point, reason = preciseAim(ray, target, gun, now)
+    if not point then
+        predictionNote = reason
+        waiting("Проверка точности", reason, C.amber)
         return
     end
-    status("Цель: " .. owner.Name, onlyKnife and "Игрок держит нож. Проверяю готовность." or "Любой игрок: роль не проверяется, включая невиновных.")
-    if os.clock() - lastAttempt < interval then return end
-    lastAttempt = os.clock()
+    if aimTarget ~= target or aimGun ~= gun then
+        aimTarget, aimGun, aimSince = target, gun, now
+    end
+    if now - aimSince < 0.012 then
+        status("Проверка цели", "Короткое подтверждение: прицел остаётся на цели.")
+        return
+    end
+    status("Цель: " .. owner.Name, "Цель и путь выстрела проверены.")
+    if now - lastAttempt < interval then return end
+    lastAttempt = now
     attempts = attempts + 1
     fire(gun)
-    if enabled then status("Цель: " .. owner.Name, "Попытка выстрела отправлена. Это не подтверждение попадания.") end
+    if enabled then status("Цель: " .. owner.Name, "Попытка выстрела отправлена; попадание не подтверждено.") end
 end
 
 -- Visual settings are local and start disabled.
@@ -681,11 +692,12 @@ connect(modeButton.Activated, function()
     if lastError ~= "" then lastError = ""; enabled = true end
     refresh()
 end)
-connect(minus.Activated, function() interval = math.max(0.15, interval - 0.05); refresh() end)
-connect(plus.Activated, function() interval = math.min(1.5, interval + 0.05); refresh() end)
+connect(minus.Activated, function() interval = math.max(0.12, interval - 0.02); refresh() end)
+connect(plus.Activated, function() interval = math.min(1.5, interval + 0.02); refresh() end)
 connect(predictButton.Activated, function()
     predictionEnabled = not predictionEnabled
-    predictionNote = predictionEnabled and "Ожидание пересечения прицела" or "Predict выключен"
+    resetAim()
+    predictionNote = predictionEnabled and "Проверка текущей цели и прогноза" or "Predict выключен"
     refresh()
 end)
 connect(predictMinus.Activated, function() predictionStrength = math.max(0.25, predictionStrength - 0.25); refresh() end)
@@ -706,15 +718,17 @@ end)
 connect(minimize.Activated, function() panel.Visible = false; restore.Visible = true; dragStart = nil end)
 connect(restore.Activated, function() panel.Visible = true; restore.Visible = false; focused = true; fitPanel() end)
 connect(close.Activated, stop)
-local lastLayout = 0
+local lastLayout, lastRefresh = 0, 0
 connect(Run.Heartbeat, function()
     if stopped then return end
     local ok, err = pcall(function()
         step()
         if stopped then return end
-        refresh()
-        if os.clock() - lastLayout > 1 then lastLayout = os.clock(); fitPanel() end
+        local now = os.clock()
+        if now - lastRefresh >= 0.1 then lastRefresh = now; refresh() end
+        if now - lastLayout > 1 then lastLayout = now; fitPanel() end
     end)
     if not ok and not stopped then fail(err) end
 end)
 fitPanel(); refresh()
+
